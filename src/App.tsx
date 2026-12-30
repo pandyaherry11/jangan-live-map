@@ -8,6 +8,7 @@ import MapView from './components/MapView';
 import { Toasts } from './components/ui';
 import { emitAck, socket } from './lib/socket';
 import { copyText } from './lib/format';
+import { buildLocalDemo, buildStats, stepBots, stepMembers, type DemoBot, type DemoMember } from './lib/localDemo';
 import type {
   AckResult,
   CircleDetail,
@@ -117,6 +118,9 @@ export default function App() {
   const toastSeq = useRef(0);
   const focusSeq = useRef(0);
   const [initialInvite] = useState(getInviteFromUrl);
+  const demoModeRef = useRef(false);
+  const demoBotsRef = useRef<DemoBot[]>([]);
+  const demoMembersRef = useRef<DemoMember[]>([]);
 
   useEffect(() => { selfRef.current = self; }, [self]);
   useEffect(() => { circlesRef.current = circles; }, [circles]);
@@ -211,9 +215,9 @@ export default function App() {
 
   // Socket event wiring (after boot)
   useEffect(() => {
-    const onConnect = () => setConn('connected');
-    const onDisconnect = () => setConn('disconnected');
-    const onConnectError = () => setConn('disconnected');
+    const onConnect = () => { if (!demoModeRef.current) setConn('connected'); };
+    const onDisconnect = () => { if (!demoModeRef.current) setConn('disconnected'); };
+    const onConnectError = () => { if (!demoModeRef.current) setConn('disconnected'); };
 
     const onPublicTick = (payload: PublicTick) => {
       setPublicBots(payload.bots || []);
@@ -300,24 +304,40 @@ export default function App() {
 
   // Join handler
   const handleJoin = useCallback(async (input: JoinInput): Promise<JoinAck> => {
-    if (!socket.connected) socket.connect();
-    const res = await emitAck<JoinAck>('user:join', input, 12000);
-    if (!res.ok || !res.state || !res.session) {
-      throw new Error(res.error || 'Join nahi ho paya.');
-    }
-    writeSession(res.session);
-    applyState(res.state);
-    if (res.joinedCircleId) {
-      setSelectedCircleId(res.joinedCircleId);
-      setTab('circle');
-      pushToast({ kind: 'success', title: 'Circle join ho gaya', body: `Aap invite code se circle mein jud gaye.` });
+    // Try realtime server first. If unavailable (static hosting / no backend), fall back to local demo mode.
+    try {
+      if (!socket.connected) socket.connect();
+      const res = await emitAck<JoinAck>('user:join', input, 8000);
+      if (!res.ok || !res.state || !res.session) {
+        throw new Error(res.error || 'Join nahi ho paya.');
+      }
+      writeSession(res.session);
+      applyState(res.state);
+      if (res.joinedCircleId) {
+        setSelectedCircleId(res.joinedCircleId);
+        setTab('circle');
+        pushToast({ kind: 'success', title: 'Circle join ho gaya', body: `Aap invite code se circle mein jud gaye.` });
+        clearInviteFromUrl();
+      } else if (input.inviteCode && res.inviteCodeValid === false) {
+        pushToast({ kind: 'info', title: 'Invite code match nahi hua', body: 'Aap map par join ho gaye hain. Sahi code se circle join kar sakte hain.' });
+      } else {
+        pushToast({ kind: 'success', title: 'JanGan par swagat hai!', body: 'Aapka anonymous public ID live map par dikh raha hai.' });
+      }
+      return res;
+    } catch {
+      // Local demo fallback (works on static Netlify deploy without backend)
+      const name = (input.name || 'Guest').trim() || 'Guest';
+      const { state, bots, circleMembers } = buildLocalDemo(name, input.cityId || 'delhi', input.inviteCode);
+      demoModeRef.current = true;
+      demoBotsRef.current = bots;
+      demoMembersRef.current = circleMembers;
+      socket.disconnect();
+      applyState(state);
+      setConn('connected');
+      pushToast({ kind: 'info', title: 'Demo mode', body: 'Backend connect nahi hua, isliye local demo mode chal raha hai. Live multi-user ke liye backend URL chahiye.' });
       clearInviteFromUrl();
-    } else if (input.inviteCode && res.inviteCodeValid === false) {
-      pushToast({ kind: 'info', title: 'Invite code match nahi hua', body: 'Aap map par join ho gaye hain. Sahi code se circle join kar sakte hain.' });
-    } else {
-      pushToast({ kind: 'success', title: 'JanGan par swagat hai!', body: 'Aapka anonymous public ID live map par dikh raha hai.' });
+      return { ok: true, session: { userId: state.self.id, token: 'local' }, state, joinedCircleId: state.circles[0]?.id ?? null, inviteCodeValid: true };
     }
-    return res;
   }, [applyState, pushToast]);
 
   // Actions
@@ -357,6 +377,12 @@ export default function App() {
   const handleChangeStatus = useCallback(async (statusId: string) => {
     const prev = selfRef.current?.status;
     setSelf((s) => (s ? { ...s, status: statusId } : s));
+    if (demoModeRef.current) {
+      const st = statuses.find((x) => x.id === statusId);
+      setCircles((cs) => cs.map(c => ({ ...c, members: c.members.map(m => m.isSelf ? { ...m, status: statusId } : m) })));
+      pushToast({ kind: 'success', title: 'Status update ho gaya', body: st ? `${st.emoji} ${st.label}` : undefined });
+      return;
+    }
     try {
       const res = await emitAck<AckResult>('status:update', { status: statusId }, 8000);
       if (!res.ok) throw new Error(res.error || 'Status update nahi hua.');
@@ -373,6 +399,10 @@ export default function App() {
     if (!current) return;
     const next = !current.sharing;
     setSelf((s) => (s ? { ...s, sharing: next } : s));
+    if (demoModeRef.current) {
+      pushToast({ kind: next ? 'success' : 'info', title: next ? 'Location sharing on ho gayi' : 'Location sharing pause ho gayi', body: next ? 'Demo mode: aapki location circle mein dikh rahi hai.' : 'Demo mode: sharing pause.' });
+      return;
+    }
     try {
       const res = await emitAck<AckResult>('location:share', { sharing: next }, 8000);
       if (!res.ok) throw new Error(res.error || 'Sharing update nahi hui.');
@@ -445,6 +475,11 @@ export default function App() {
   }, [pushToast]);
 
   const handlePing = useCallback(async (circleId: string, targetId?: string): Promise<AckResult> => {
+    if (demoModeRef.current) {
+      pushToast({ kind: 'ping', title: targetId ? 'Ping bhej diya gaya' : 'Sabko ping bhej diya gaya', body: 'Demo mode: ping simulate hua.' });
+      setCircles((cs) => cs.map(c => c.id===circleId ? { ...c, events: [{ id:`e_${Date.now()}`, type:'ping', text:`${selfRef.current?.name ?? 'Aap'} ne ping kiya 👋`, at:Date.now() }, ...c.events].slice(0,12) } : c));
+      return { ok: true, sentTo: 1 };
+    }
     const res = await emitAck<AckResult>('circle:ping', { circleId, targetId }, 9000);
     if (res.ok) {
       if (targetId) pushToast({ kind: 'ping', title: 'Ping bhej diya gaya', body: 'Member ko notification mil jayega.' });
@@ -454,6 +489,15 @@ export default function App() {
   }, [pushToast]);
 
   const handleCreateCircle = useCallback(async (name: string, emoji: string): Promise<AckResult> => {
+    if (demoModeRef.current) {
+      const id = `c_${Date.now()}`;
+      const code = Math.random().toString(36).slice(2,8).toUpperCase();
+      const me = selfRef.current;
+      const circle: CircleDetail = { id, code, name, emoji, ownerId: me?.id ?? 'u_self', isOwner:true, isSeed:false, createdAt:Date.now(), members: me ? [{ id:me.id, publicId:me.publicId, name:me.name, initials:me.initials, color:me.color, status:me.status, area:me.area, cityName:me.cityName, lat:me.lat, lng:me.lng, sharing:me.sharing, online:true, lastSeen:Date.now(), isSelf:true, isBot:false, accuracy:me.accuracy }] : [], events:[{id:`e_${Date.now()}`, type:'create', text:`${me?.name ?? 'Aap'} ne "${name}" circle banaya ✨`, at:Date.now()}] };
+      setCircles((cs)=>[...cs, circle]); setSelectedCircleId(id); setTab('circle');
+      pushToast({ kind: 'success', title: 'Circle ban gaya', body: `Code: ${code} (demo mode)` });
+      return { ok:true, circleId:id, code };
+    }
     const res = await emitAck<AckResult>('circle:create', { name, emoji }, 10000);
     if (res.ok && res.circleId) {
       setSelectedCircleId(res.circleId);
@@ -464,6 +508,10 @@ export default function App() {
   }, [pushToast]);
 
   const handleJoinCircle = useCallback(async (code: string): Promise<AckResult> => {
+    if (demoModeRef.current) {
+      pushToast({ kind: 'info', title: 'Demo mode', body: 'Live circle join ke liye backend chahiye. Is demo mein local circle uplabdh hai.' });
+      return { ok: false, error: 'Demo mode mein live join uplabdh nahi hai. Local circle use karein.' };
+    }
     const res = await emitAck<AckResult>('circle:join', { code }, 10000);
     if (res.ok && res.circleId) {
       setSelectedCircleId(res.circleId);
@@ -568,6 +616,29 @@ export default function App() {
       }
     };
   }, []);
+
+  // Local demo simulation (for static hosting without backend)
+  useEffect(() => {
+    if (!demoModeRef.current || !self) return;
+    const id = window.setInterval(() => {
+      if (!demoModeRef.current) return;
+      stepBots(demoBotsRef.current);
+      stepMembers(demoMembersRef.current);
+      setPublicBots(demoBotsRef.current.map(b => ({ id:b.id, pid:b.pid, lat:b.lat, lng:b.lng, status:b.status, cityId:b.cityId, cityName:b.cityName, area:b.area })));
+      const me = selfRef.current;
+      setCircles((cs) => cs.map(c => ({
+        ...c,
+        members: c.members.map(m => {
+          if (m.isSelf && me) return { ...m, lat: me.lat, lng: me.lng, status: me.status, area: me.area, cityName: me.cityName, sharing: me.sharing, online: true, lastSeen: Date.now() };
+          const dm = demoMembersRef.current.find(x => x.id === m.id);
+          if (dm) return { ...m, lat: dm.lat, lng: dm.lng, status: dm.status, lastSeen: dm.lastSeen, area: dm.area, cityName: dm.cityName, sharing: true, online: true };
+          return m;
+        }),
+      })));
+      setStats(buildStats(demoBotsRef.current, 1));
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [self]);
 
   const selectedCircle = useMemo(
     () => circles.find((c) => c.id === selectedCircleId) ?? circles[0] ?? null,
